@@ -35,6 +35,8 @@ Browse all releases: https://github.com/devcloud-dev/dxr-releases/releases
 
 ## Bootstrap a new Grok VM onto dxr-fabric
 
+**Short version: see [HOWTO.md](HOWTO.md).** Details below.
+
 `bootstrap-grok-vm.sh` prepares a fresh Grok VM (Linux x86_64, no systemd
 required) to join the `dxr-fabric` overlay. It contains no secrets: the host
 private key is generated on the VM and never leaves it, and all
