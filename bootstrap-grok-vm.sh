@@ -31,6 +31,9 @@ SUP_MAIN="${DXR_FABRIC_SUPERVISORD_CONF:-/etc/supervisor/supervisord.conf}"
 NET_RUN_DIR=/run/devopsx/fabric-net
 TUN_DEV=dcr0
 SESSION="${DXR_FABRIC_SESSION:-devcloud-fabric}"
+# Persistent copy of identity+config; /workspace survives a VM wipe, $HOME may not.
+# Plain dir name on purpose: box updates wipe dist|build|out|coverage|target and dot-dirs.
+STATE_DIR="${DXR_FABRIC_STATE_DIR:-/workspace/dxr-fabric-state}"
 
 HOST="${DXR_FABRIC_HOST:-}"
 REALM="${DXR_FABRIC_REALM:-}"
@@ -42,7 +45,10 @@ PEER_CIDR="${DXR_FABRIC_PEER_CIDR:-}"
 PEER_CIDRS="${DXR_FABRIC_PEER_CIDRS:-}"
 HOST_ID="${DXR_FABRIC_HOST_ID:-}"
 BUNDLE=""; CERT_DIR=""
-NO_APT=0; NO_DXR=0; UPDATE_DXR=0; NO_START=0
+NO_APT=0; NO_HOSTNAME=0; HOST_EXPLICIT=0; NO_DXR=0; UPDATE_DXR=0; NO_START=0
+
+# ping may be absent and ICMP grants vary: probe any granted TCP port instead
+reach_ok() { local h="$1" p; for p in 2049 22022 22; do timeout 3 bash -c "</dev/tcp/$h/$p" 2>/dev/null && return 0; done; return 1; }
 
 log()  { printf '%s\n' "bootstrap-grok-vm: $*"; }
 warn() { printf '%s\n' "bootstrap-grok-vm: warning: $*" >&2; }
@@ -78,7 +84,8 @@ PHASE 1: prepare
      address, and grants ACLs.
 
   prepare options:
-    --host <name>     fabric host name (default: short hostname)
+    --host <name>     fabric host name; also sets the system hostname to it
+                      (default: current short hostname). --no-hostname skips that.
     --realm <realm>   realm the operator should enroll into (recorded only)
     --no-apt          do not install missing apt packages
     --no-dxr          do not download/install dxr
@@ -93,7 +100,7 @@ PHASE 2: activate
   2. Write <host>.toml (mesh config), run-dialer.sh and
      /workspace/supervisor/conf.d/dxr-fabric.conf (same shape as the
      reference Grok VM dialer).
-  3. Create the persistent dcr0 tun device as root
+  3. Create the persistent dcr0 tun device as the VM user with network privileges
      (dxr fabric mesh net reconcile --config <host>.toml).
   4. Start/reload supervisord, start dxr-fabric, print status
      (supervisorctl status dxr-fabric, ip addr show dcr0,
@@ -131,7 +138,24 @@ PHASE 2: activate
       --server-name authority.fabric.example \
       --address <overlay-ip> --peer-cidr <authority-overlay-ip>
 
+WIPE/REBOOT RECOVERY (standard routine)
+  save      copy host key, chain, fleet root, mesh config, params and SSH keys to
+            $DXR_FABRIC_STATE_DIR (default /workspace/dxr-fabric-state, mode 700).
+            Runs automatically after activate and after a successful boot.
+  restore   put back any MISSING saved files (never overwrites existing ones).
+  boot      restore -> prereqs+dxr -> write configs -> dcr0 -> supervisor -> wait
+            for data_ready + ping the authority. Idempotent; run from the VM
+            startup path after a wipe/reboot. Fails loudly ("re-enrollment
+            needed") instead of generating a new identity when no state exists.
+
+  dxr-rpc   install the dxr-rpc client (~/.local/bin) from $STATE_DIR/bin or --dxr-rpc-from
+            <path|url>, add ssh alias `inf`; kept in the state dir so a wipe restores it. Run by boot.
+  mounts    mount inf's NFSv4.2 /devcloud (ONE mount; dxr dcb dc-control bin tmp
+            scripts appear as subdirs) over the overlay; idempotent; run by boot.
+            Needs the inf-side export + fabric tcp/2049 grant for this host.
+
 PATH OVERRIDES (testing)
+  DXR_FABRIC_STATE_DIR,
   DXR_FABRIC_DIR, DXR_FABRIC_LOG_DIR, DXR_FABRIC_SUPERVISOR_CONF_DIR,
   DXR_FABRIC_SUPERVISORD_CONF, DXR_RELEASE_BASE
 EOF
@@ -150,6 +174,24 @@ valid_ipv4() { [[ "${1%%/*}" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; }
 default_host() {
   if [ -z "$HOST" ]; then HOST="$(hostname -s 2>/dev/null || hostname)"; fi
   valid_name "$HOST" || die "invalid host name '$HOST' (use --host)"
+}
+
+# Make the system hostname match the fabric host name (gf1/gf2/gf4...). Idempotent.
+# Done for every phase that has a host name, unless --no-hostname. No systemd on
+# these VMs, so: hostname(1) + /etc/hostname + a 127.0.1.1 line in /etc/hosts.
+set_hostname() {
+  [ "$NO_HOSTNAME" -eq 0 ] || return 0
+  [ -n "$HOST" ] || return 0
+  local cur; cur="$(hostname -s 2>/dev/null || hostname)"
+  [ "$cur" = "$HOST" ] && grep -qx "$HOST" /etc/hostname 2>/dev/null && return 0
+  as_root hostname "$HOST" || { warn "cannot set hostname to $HOST"; return 0; }
+  printf '%s\n' "$HOST" | as_root tee /etc/hostname >/dev/null
+  if grep -qE '^127\.0\.1\.1[[:space:]]' /etc/hosts 2>/dev/null; then
+    as_root sed -i -E "s/^127\.0\.1\.1[[:space:]].*/127.0.1.1 $HOST/" /etc/hosts
+  else
+    printf '127.0.1.1 %s\n' "$HOST" | as_root tee -a /etc/hosts >/dev/null
+  fi
+  log "hostname set: $cur -> $HOST"
 }
 
 key_file()   { printf '%s/%s-key.pem' "$FABRIC_DIR" "$HOST"; }
@@ -177,6 +219,22 @@ check_prereqs() {
   need openssl openssl
   need supervisord supervisor
   need sshd openssh-server /usr/sbin/sshd
+  need setpriv util-linux      # root startup wrapper
+  need flock util-linux
+  need mount.nfs nfs-common /sbin/mount.nfs    # NFS /devcloud shares
+  # Operator tools: best-effort (a failure here never blocks the fabric)
+  local tools=() t
+  for t in "ping:iputils-ping" "htop:htop" "whois:whois" "nmap:nmap" "dig:dnsutils" "traceroute:traceroute" \
+           "tcpdump:tcpdump" "iperf3:iperf3" "rsync:rsync" "less:less" "nc:netcat-openbsd" "ss:iproute2"; do
+    command -v "${t%%:*}" >/dev/null 2>&1 || tools+=("${t#*:}")
+  done
+  if [ "${#tools[@]}" -gt 0 ] && [ "$NO_APT" -eq 0 ]; then
+    log "  installing operator tools: ${tools[*]}"
+    export DEBIAN_FRONTEND=noninteractive
+    as_root apt-get update -qq >/dev/null 2>&1 || true
+    as_root apt-get install -y -qq --no-install-recommends "${tools[@]}" >/dev/null 2>&1 \
+      || { local x; for x in "${tools[@]}"; do as_root apt-get install -y -qq --no-install-recommends "$x" >/dev/null 2>&1 || warn "optional package failed: $x"; done; }
+  fi
   if [ "${#missing_pkgs[@]}" -eq 0 ]; then log "  packages: all present"; return; fi
   log "  missing packages: ${missing_pkgs[*]}"
   if [ "$NO_APT" -eq 1 ]; then warn "--no-apt set; continuing without installing them"; return; fi
@@ -207,6 +265,7 @@ install_dxr() {
 }
 
 ensure_supervisor_include() {
+  [ "$NO_START" -eq 0 ] || { log "  --no-start: not touching $SUP_MAIN"; return 0; }
   as_root mkdir -p "$SUP_CONF_DIR"
   as_root chown "$RUN_USER" "$SUP_CONF_DIR" 2>/dev/null || true
   if [ ! -f "$SUP_MAIN" ]; then
@@ -308,6 +367,7 @@ EOF
 
 do_prepare() {
   default_host
+  [ "$HOST_EXPLICIT" -eq 1 ] && set_hostname
   check_prereqs
   install_dxr
   setup_layout
@@ -441,13 +501,13 @@ EOF
 #!/bin/bash
 # $HOST dxr-fabric peer dialer launcher (supervisord, runs as user $RUN_USER).
 # Generated by bootstrap-grok-vm.sh. dcr0 + $NET_RUN_DIR/dcr0.json are
-# pre-created by root (persistent tun, owner $RUN_USER).
+# prepared by the supervisor startup wrapper (persistent tun, owner $RUN_USER).
 set -u
 D=$FABRIC_DIR
 export HOME=$RUN_HOME
 export PATH=$RUN_HOME/.local/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 if ! ip link show $TUN_DEV >/dev/null 2>&1 || [ ! -f $NET_RUN_DIR/$TUN_DEV.json ]; then
-  echo "$TUN_DEV or ownership marker missing; recreate with root: dxr fabric mesh net reconcile --config $toml" >&2
+  echo "$TUN_DEV or ownership marker missing; recreate with: sudo /usr/local/lib/dxr-fabric/start-dialer.sh prepare-network" >&2
   exit 1
 fi
 export DEVOPSX_FABRIC_LOCAL_HOST=$HOST
@@ -471,12 +531,88 @@ exec "\$DXR_BIN" control-server --session $SESSION
 EOF
   as_user chmod 0755 "$launcher"
 
+  local startup=/usr/local/lib/dxr-fabric/start-dialer.sh
+  local owner_uid owner_gid q_toml q_launcher q_home
+  owner_uid="$(id -u "$RUN_USER")"; owner_gid="$(id -g "$RUN_USER")"
+  printf -v q_toml '%q' "$toml"
+  printf -v q_launcher '%q' "$launcher"
+  printf -v q_home '%q' "$RUN_HOME"
+  [[ "$q_toml$q_launcher$q_home" != *'`'* ]] || die "unsupported backtick in path"
+  if [ "$NO_START" -eq 1 ]; then log "  --no-start: root wrapper not installed"; else
+  as_root install -d -o root -g root -m 0755 /usr/local/lib/dxr-fabric
+  as_root tee "$startup" >/dev/null <<DXR_STARTUP
+#!/bin/bash
+# Root-owned startup wrapper for ${HOST}. The dialer itself runs as ${RUN_USER}.
+set -euo pipefail
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+uid=${owner_uid}
+gid=${owner_gid}
+net=/run/devopsx/fabric-net
+control=/run/devopsx/fabric
+dev=${TUN_DEV}
+config=${q_toml}
+launcher=${q_launcher}
+marker="\$net/\$dev.json"
+
+fail() { printf 'dxr-fabric startup: %s\\n' "\$*" >&2; exit 1; }
+[ "\$(id -u)" -eq 0 ] || fail "must be run as root"
+for d in /run/devopsx "\$net" "\$control"; do
+  [ ! -L "\$d" ] || fail "\$d is a symbolic link"
+  mkdir -p "\$d"
+done
+chown -h "\$uid:\$gid" "\$net" "\$control"
+chmod 0755 "\$net"
+chmod 0700 "\$control"
+
+exec 9>/run/devopsx/dxr-fabric-start.lock
+flock 9
+
+as_owner() {
+  /usr/bin/setpriv --reuid="\$uid" --regid="\$gid" --init-groups \\
+    env HOME=${q_home} PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "\$@"
+}
+
+if ip link show "\$dev" >/dev/null 2>&1; then
+  # Reuse only the tunnel created for this exact configuration.
+  [ -f "\$marker" ] && [ ! -L "\$marker" ] || fail "\$dev exists without its ownership marker; leaving it unchanged"
+  [ "\$(stat -c %u "\$marker")" = "\$uid" ] || fail "\$marker has an unexpected owner"
+  index=\$(ip -j link show "\$dev" | jq -er '.[0].ifindex')
+  digest=\$(as_owner cat -- "\$config" | sha256sum | cut -d' ' -f1)
+  as_owner cat -- "\$marker" | jq -e --arg dev "\$dev" --arg digest "\$digest" \\
+    --argjson index "\$index" --argjson uid "\$uid" \\
+    '.schema == "dxr.fabric-tunnel-marker/v1" and .name == \$dev and .config_sha256 == \$digest and .ifindex == \$index and .owner_uid == \$uid' \\
+    >/dev/null || fail "\$dev does not match this configuration; leaving it unchanged"
+else
+  if [ -e "\$marker" ] || [ -L "\$marker" ]; then
+    fail "\$marker exists but \$dev is missing; inspect the stale marker before retrying"
+  fi
+  /usr/bin/setpriv --reuid="\$uid" --regid="\$gid" --clear-groups \\
+    --inh-caps=+net_admin --ambient-caps=+net_admin \\
+    env HOME=${q_home} PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\
+    /usr/local/bin/dxr fabric mesh net reconcile --config "\$config"
+fi
+ip link show "\$dev" >/dev/null 2>&1 || fail "\$dev was not created"
+flock -u 9
+exec 9>&-
+
+case "\${1:-}" in
+  prepare-network) exit 0 ;;
+  start) exec /usr/bin/setpriv --reuid="\$uid" --regid="\$gid" --init-groups \\
+      env PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin /bin/bash "\$launcher" ;;
+  *) fail "usage: \$0 prepare-network|start" ;;
+esac
+DXR_STARTUP
+  as_root chown root:root "$startup"
+  as_root chmod 0755 "$startup"
+  fi
+
   as_root mkdir -p "$SUP_CONF_DIR" "$LOG_DIR"
   as_root tee "$conf" >/dev/null <<EOF
 [program:dxr-fabric]
-command=$launcher
+command=$startup start
 directory=$FABRIC_DIR
-user=$RUN_USER
+user=root
 autostart=true
 autorestart=true
 startsecs=5
@@ -492,8 +628,7 @@ EOF
 }
 
 setup_dcr0() {
-  as_root mkdir -p "$NET_RUN_DIR"
-  as_root "$DXR_BIN" fabric mesh net reconcile --config "$(toml_file)"
+  as_root /usr/local/lib/dxr-fabric/start-dialer.sh prepare-network
   ip link show "$TUN_DEV" >/dev/null 2>&1 || die "$TUN_DEV was not created"
   log "  $TUN_DEV ready"
 }
@@ -529,6 +664,7 @@ show_status() {
 do_activate() {
   load_params_file
   default_host
+  set_hostname
   [ -n "$AUTHORITY_ENDPOINT" ] || die "--authority-endpoint <authority-host>:4433 is required"
   [[ "$AUTHORITY_ENDPOINT" =~ :[0-9]+$ ]] || die "--authority-endpoint must be host:port"
   if [ -z "$SERVER_NAME" ]; then
@@ -553,6 +689,7 @@ do_activate() {
   save_params
   write_configs
   if [ "$NO_START" -eq 1 ]; then log "--no-start set; skipping dcr0 and supervisord"; return; fi
+  save_state
   log "[3/4] dcr0"
   setup_dcr0
   log "[4/4] supervisord"
@@ -561,11 +698,145 @@ do_activate() {
   show_status
 }
 
+# ------------------------------------------------------------ save/restore/boot
+# State = host key, issued chain, fleet root, mesh config, params, SSH keys.
+# Never printed, never in git. Restore only fills MISSING files (never overwrites
+# a differing live file) so a healthy VM is untouched.
+STATE_SSH_FILES="id_ed25519 id_ed25519.pub id_ed25519_inf id_ed25519_inf.pub inf_door_ed25519 inf_door_ed25519.pub inf_tunnel_ed25519 inf_tunnel_ed25519.pub"
+state_copy() { # src dst mode ; copy if dst missing or differs
+  local src="$1" dst="$2" mode="$3"
+  [ -f "$src" ] || return 0
+  if [ -f "$dst" ] && cmp -s "$src" "$dst"; then return 0; fi
+  install -m "$mode" "$src" "$dst"
+}
+save_state() {
+  default_host
+  [ -f "$(key_file)" ] && [ -f "$(chain_file)" ] || die "nothing to save: missing $(key_file) or $(chain_file)"
+  ( umask 077; as_user mkdir -p "$STATE_DIR/fabric" "$STATE_DIR/ssh" ); as_user chmod 0700 "$STATE_DIR" "$STATE_DIR/fabric" "$STATE_DIR/ssh"
+  local f
+  for f in "$(key_file)" "$(chain_file)" "$(ca_file)" "$(toml_file)" "$FABRIC_DIR/activate.env" "$FABRIC_DIR/run-dialer.sh"; do
+    [ -f "$f" ] && as_user bash -c "$(declare -f state_copy); state_copy '$f' '$STATE_DIR/fabric/$(basename "$f")' 0600"
+  done
+  for f in $STATE_SSH_FILES; do
+    [ -f "$RUN_HOME/.ssh/$f" ] && as_user bash -c "$(declare -f state_copy); state_copy '$RUN_HOME/.ssh/$f' '$STATE_DIR/ssh/$f' 0600"
+  done
+  [ -f "$SUP_CONF_DIR/dxr-fabric.conf" ] && as_user bash -c "$(declare -f state_copy); state_copy '$SUP_CONF_DIR/dxr-fabric.conf' '$STATE_DIR/fabric/dxr-fabric.conf' 0600"
+  printf '%s\n' "$HOST" | as_user tee "$STATE_DIR/host" >/dev/null; as_user chmod 0600 "$STATE_DIR/host"
+  log "state saved to $STATE_DIR (mode $(stat -c %a "$STATE_DIR"))"
+}
+restore_state() {
+  [ -d "$STATE_DIR/fabric" ] || { warn "no saved state at $STATE_DIR"; return 1; }
+  if [ -z "$HOST" ] && [ -f "$STATE_DIR/host" ]; then HOST="$(head -n1 "$STATE_DIR/host")"; fi
+  default_host
+  ( umask 077; as_user mkdir -p "$FABRIC_DIR" "$RUN_HOME/.ssh" ); as_user chmod 0700 "$FABRIC_DIR" "$RUN_HOME/.ssh"
+  local f n=0
+  for f in "$STATE_DIR"/fabric/*; do
+    [ -f "$f" ] || continue
+    case "$(basename "$f")" in dxr-fabric.conf) continue ;; esac
+    if [ ! -e "$FABRIC_DIR/$(basename "$f")" ]; then as_user install -m 0600 "$f" "$FABRIC_DIR/$(basename "$f")"; n=$((n+1)); log "  restored fabric/$(basename "$f")"; fi
+  done
+  for f in "$STATE_DIR"/ssh/*; do
+    [ -f "$f" ] || continue
+    if [ ! -e "$RUN_HOME/.ssh/$(basename "$f")" ]; then as_user install -m 0600 "$f" "$RUN_HOME/.ssh/$(basename "$f")"; n=$((n+1)); log "  restored ssh/$(basename "$f")"; fi
+  done
+  log "restore: $n file(s) restored"
+}
+do_boot() { # idempotent wipe/reboot recovery: restore -> prereqs/dxr -> configs -> dcr0 -> supervisor -> verify
+  restore_state || true
+  default_host
+  set_hostname
+  [ -f "$(key_file)" ] && [ -f "$(chain_file)" ] && [ -f "$(ca_file)" ] || die "no host identity for $HOST (no saved state): re-enrollment needed (run prepare, send CSR to operator)"
+  check_prereqs
+  install_dxr
+  as_user mkdir -p "$LOG_DIR"; ensure_supervisor_include
+  load_params_file
+  [ -n "$AUTHORITY_ENDPOINT" ] && [ -n "$ADDRESS" ] && [ -n "$PEER_CIDR" ] || die "missing saved params ($FABRIC_DIR/activate.env)"
+  [ -n "$SERVER_NAME" ] || SERVER_NAME="${AUTHORITY_ENDPOINT%:*}"
+  [ -n "$PEER_HOST" ] || PEER_HOST="${SERVER_NAME%%.*}"
+  write_configs
+  if [ "$NO_START" -eq 1 ]; then log "boot --no-start: restore+configs only; dcr0/supervisor untouched"; return 0; fi
+  setup_dcr0
+  start_supervisor
+  local i; for i in 1 2 3 4 5 6 7 8 9 10 11 12; do
+    sleep 5
+    if as_user env HOME="$RUN_HOME" "$DXR_BIN" fabric route show 2>/dev/null | grep -q '"state":"data_ready"' && reach_ok "${PEER_CIDR%%/*}"; then
+      log "boot: data_ready and $PEER_CIDR reachable"; save_state; do_mounts || warn "boot: NFS mounts incomplete (fabric is up)"; do_dxr_rpc || warn "boot: dxr-rpc not installed"; return 0
+    fi
+  done
+  show_status; die "boot: link not data_ready after 60s"
+}
+
+# ------------------------------------------------------------------ mounts
+# Restricted NFSv4.2 view of inf's /devcloud over the overlay (replaces sshfs).
+# inf side (not done here): /etc/exports.d/devcloud.exports line per client overlay
+# IP (all_squash->devopsx) + fabric ACL grant tcp/2049 client->inf + iptables 2049 only from dcr0.
+NFS_SHARES="${DXR_FABRIC_NFS_SHARES:-dxr dcb dc-control bin tmp scripts}"
+NFS_OPTS="vers=4.2,proto=tcp,hard,timeo=600,rsize=1048576,wsize=1048576,nconnect=4"
+do_mounts() {
+  load_params_file
+  local srv="${PEER_CIDR%%/*}"; [ -n "$srv" ] || srv="${FABRIC_HUB_IP:-}"
+  if ! { command -v mount.nfs >/dev/null 2>&1 || [ -x /sbin/mount.nfs ]; }; then
+    [ "$NO_APT" -eq 0 ] || die "mount.nfs missing and --no-apt set"
+    as_root apt-get install -y -qq --no-install-recommends nfs-common >/dev/null || die "cannot install nfs-common"
+  fi
+  as_root mkdir -p /devcloud
+  # drop an obsolete sshfs mount on any share path
+  local d
+  for d in $NFS_SHARES; do
+    if findmnt -rn -t fuse.sshfs "/devcloud/$d" >/dev/null 2>&1; then as_user fusermount3 -u "/devcloud/$d" 2>/dev/null || as_root umount -l "/devcloud/$d"; fi
+  done
+  reach_ok "$srv" || { warn "mounts: $srv unreachable (overlay down?)"; return 1; }
+  if ! mountpoint -q /devcloud; then
+    as_root mount -t nfs4 -o "$NFS_OPTS" "$srv:/devcloud" /devcloud || { warn "mounts: cannot mount $srv:/devcloud (inf export/grant for this host missing?)"; return 1; }
+  fi
+  # ONE mount only (Noah 2026-01-01): /devcloud shows dxr dcb dc-control bin tmp scripts
+  # as plain subdirectories; nothing is mounted per share. Drop any old per-share mounts.
+  local rc=0
+  for d in $NFS_SHARES; do
+    if findmnt -rn -t nfs4 "/devcloud/$d" >/dev/null 2>&1; then as_root umount "/devcloud/$d" 2>/dev/null || as_root umount -l "/devcloud/$d" || rc=1; fi
+  done
+  ls /devcloud >/dev/null 2>&1 || { warn "mounts: /devcloud not readable"; rc=1; }
+  grep -q "^$srv:/devcloud " /etc/fstab 2>/dev/null || printf '%s\n' "$srv:/devcloud /devcloud nfs4 _netdev,nofail,x-systemd.automount,$NFS_OPTS 0 0" | as_root tee -a /etc/fstab >/dev/null
+  log "mounts: $(findmnt -rn -t nfs4 -o TARGET | tr '\n' ' ')"
+  return $rc
+}
+
+# ------------------------------------------------------------------ dxr-rpc
+# Client for dxr control-server sockets (ssh alias `inf`, default). Lives at
+# ~/.local/bin/dxr-rpc, state in ~/.local/state/dxr-rpc. The binary is kept in
+# $STATE_DIR/bin so a wiped VM can restore it with no network. First install:
+# copy it to $STATE_DIR/bin/dxr-rpc (or pass --dxr-rpc-from <path|url>) and run `dxr-rpc` phase.
+DXR_RPC_FROM="${DXR_FABRIC_DXR_RPC_FROM:-}"
+do_dxr_rpc() {
+  local dst="$RUN_HOME/.local/bin/dxr-rpc" src="$STATE_DIR/bin/dxr-rpc"
+  as_user mkdir -p "$RUN_HOME/.local/bin" "$RUN_HOME/.local/state/dxr-rpc" "$STATE_DIR/bin"
+  if [ -n "$DXR_RPC_FROM" ]; then
+    case "$DXR_RPC_FROM" in
+      http*) as_user curl -fsSL -o "$src.new" "$DXR_RPC_FROM" || die "download failed: $DXR_RPC_FROM" ;;
+      *)     as_user cp "$DXR_RPC_FROM" "$src.new" || die "cannot read $DXR_RPC_FROM" ;;
+    esac
+    as_user chmod 0755 "$src.new"; as_user mv "$src.new" "$src"
+  elif [ ! -x "$src" ] && [ -x /devcloud/bin/dxr-rpc ]; then
+    as_user cp /devcloud/bin/dxr-rpc "$src"
+  fi
+  if [ -x "$src" ] && ! { [ -x "$dst" ] && cmp -s "$src" "$dst"; }; then as_user install -m 0755 "$src" "$dst"; log "dxr-rpc installed -> $dst"; fi
+  [ -x "$dst" ] || { warn "dxr-rpc not installed (no copy in $STATE_DIR/bin; pass --dxr-rpc-from)"; return 1; }
+  [ -x "$src" ] || as_user cp "$dst" "$src"            # keep a persistent copy
+  # ssh alias `inf` over the overlay door, only if the user has none
+  local cfg="$RUN_HOME/.ssh/config" key="$RUN_HOME/.ssh/id_ed25519"
+  [ -f "$RUN_HOME/.ssh/inf_door_ed25519" ] && key="$RUN_HOME/.ssh/inf_door_ed25519"
+  if ! grep -qE '^Host[[:space:]]+inf([[:space:]]|$)' "$cfg" 2>/dev/null; then
+    printf 'Host inf\n  HostName %s\n  Port %s\n  User devopsx\n  IdentityFile %s\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' "${FABRIC_HUB_IP:-127.0.0.1}" "${FABRIC_DOOR_PORT:-22022}" "$key" | as_user tee -a "$cfg" >/dev/null
+    as_user chmod 0600 "$cfg"; log "dxr-rpc: wrote Host inf (${FABRIC_HUB_IP:-?}:${FABRIC_DOOR_PORT:-22022}) to $cfg"
+  fi
+  log "dxr-rpc: $("$dst" --version 2>/dev/null | head -1 || echo installed) ($(sha256sum "$dst" | cut -c1-16))"
+}
+
 # ------------------------------------------------------------------- main
 PHASE=prepare
 if [ "$#" -gt 0 ]; then
   case "$1" in
-    prepare|activate|status) PHASE="$1"; shift ;;
+    prepare|activate|status|save|restore|boot|mounts|dxr-rpc) PHASE="$1"; shift ;;
     --activate) PHASE=activate; shift ;;
     --prepare) PHASE=prepare; shift ;;
   esac
@@ -574,7 +845,9 @@ while [ "$#" -gt 0 ]; do
   case "$1" in
     -h|--help) usage; exit 0 ;;
     --activate) PHASE=activate ;;
-    --host) HOST="${2:?--host needs a value}"; shift ;;
+    --host) HOST="${2:?--host needs a value}"; HOST_EXPLICIT=1; shift ;;
+    --no-hostname) NO_HOSTNAME=1 ;;
+    --dxr-rpc-from) DXR_RPC_FROM="${2:?--dxr-rpc-from needs a value}"; shift ;;
     --realm) REALM="${2:?--realm needs a value}"; shift ;;
     --authority-endpoint) AUTHORITY_ENDPOINT="${2:?--authority-endpoint needs a value}"; shift ;;
     --server-name) SERVER_NAME="${2:?--server-name needs a value}"; shift ;;
@@ -598,4 +871,9 @@ case "$PHASE" in
   prepare) do_prepare ;;
   activate) do_activate ;;
   status) show_status ;;
+  save) save_state ;;
+  restore) restore_state ;;
+  boot) do_boot ;;
+  mounts) do_mounts ;;
+  dxr-rpc) do_dxr_rpc ;;
 esac
